@@ -1,16 +1,17 @@
+
 """
 HepatoCare AI Backend - Main FastAPI Application
 """
 
 import time
 import uuid
-import os
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.api.v1.endpoints import router as api_v1_router
+
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -20,7 +21,8 @@ app = FastAPI(
     docs_url="/docs"
 )
 
-# CORS Setup
+
+# CORS Configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if settings.DEBUG else settings.CORS_ORIGINS,
@@ -29,26 +31,34 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Middleware for Request ID & Security Headers
+
+# Middleware for Request ID and Security Headers
 @app.middleware("http")
 async def add_security_headers_and_request_id(request: Request, call_next):
+
     request_id = str(uuid.uuid4())
     start_time = time.time()
-    
+
     response = await call_next(request)
-    
+
     process_time = time.time() - start_time
+
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time"] = f"{process_time:.4f}s"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Content-Security-Policy"] = "default-src 'self'"
-    
+
     return response
 
-# Include API Router
-app.include_router(api_v1_router, prefix=settings.API_V1_STR)
 
+# Include API Router
+app.include_router(
+    api_v1_router,
+    prefix=settings.API_V1_STR
+)
+
+
+# Root Endpoint
 @app.get("/")
 def root():
     return {
@@ -57,6 +67,14 @@ def root():
         "health": "/api/v1/health"
     }
 
+
+# Run Application Locally
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True
+    )

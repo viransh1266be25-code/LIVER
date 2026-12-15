@@ -45,22 +45,109 @@ class InferenceEngine:
         self._load_artifacts()
 
     def _load_artifacts(self):
-        try:
-            if os.path.exists(settings.MODEL_PATH):
-                self.model_pipeline = joblib.load(settings.MODEL_PATH)
-                print(f"Loaded model pipeline from {settings.MODEL_PATH}")
-            else:
-                print(f"Model path {settings.MODEL_PATH} not found. Will load on demand.")
+        """
+        Load the trained model as a required dependency.
+        SHAP and model-card artifacts are optional; model inference is not.
+        """
+        if not os.path.isfile(settings.MODEL_PATH):
+            raise FileNotFoundError(
+                f"Required trained model was not found: {settings.MODEL_PATH}"
+            )
 
-            if os.path.exists(settings.SHAP_PATH):
-                data = joblib.load(settings.SHAP_PATH)
-                self.shap_explainer = data.get("explainer")
-            
-            if os.path.exists(settings.MODEL_CARD_PATH):
-                with open(settings.MODEL_CARD_PATH, "r") as f:
+        self.model_pipeline = joblib.load(settings.MODEL_PATH)
+        if not hasattr(self.model_pipeline, "predict_proba"):
+            raise TypeError(
+                "The loaded model must implement predict_proba() because "
+                "this service returns an experimental class-1 score."
+            )
+
+        # Validate that the model exposes class label 1 at startup.
+        classes = getattr(self.model_pipeline, "classes_", None)
+        if classes is None and hasattr(self.model_pipeline, "named_steps"):
+            try:
+                classes = list(self.model_pipeline.named_steps.values())[-1].classes_
+            except (AttributeError, IndexError, TypeError):
+                classes = None
+        if classes is None or sum(str(label) == "1" for label in classes) != 1:
+            raise ValueError(
+                "The trained model must expose exactly one positive class labelled 1."
+            )
+
+        print(f"Loaded trained model pipeline from {settings.MODEL_PATH}")
+
+        # Explainability assets are optional and must not prevent model loading.
+        try:
+            if os.path.isfile(settings.SHAP_PATH):
+                shap_data = joblib.load(settings.SHAP_PATH)
+                if isinstance(shap_data, dict):
+                    self.shap_explainer = shap_data.get("explainer")
+                else:
+                    # Also support an explainer saved directly with joblib.
+                    self.shap_explainer = shap_data
+        except Exception as exc:
+            self.shap_explainer = None
+            print(f"Optional SHAP artifact could not be loaded: {exc}")
+
+        try:
+            if os.path.isfile(settings.MODEL_CARD_PATH):
+                with open(settings.MODEL_CARD_PATH, "r", encoding="utf-8") as f:
                     self.model_card = json.load(f)
-        except Exception as e:
-            print(f"Error loading model artifacts: {e}")
+        except Exception as exc:
+            self.model_card = None
+            print(f"Optional model card could not be loaded: {exc}")
+
+    def _get_positive_class_probability(self, df_input: pd.DataFrame) -> float:
+        """
+        Return the probability associated with class label 1.
+
+        The class index is resolved from the fitted pipeline's classes_ metadata;
+        the method deliberately does not assume that column 1 is always positive.
+        """
+        if self.model_pipeline is None:
+            raise RuntimeError("Model pipeline is not loaded.")
+
+        probabilities = np.asarray(self.model_pipeline.predict_proba(df_input))
+
+        if probabilities.ndim != 2 or probabilities.shape[0] != 1:
+            raise ValueError(
+                f"Unexpected predict_proba output shape: {probabilities.shape}"
+            )
+
+        classes = getattr(self.model_pipeline, "classes_", None)
+
+        # Some sklearn Pipelines expose classes_ only on their final estimator.
+        if classes is None and hasattr(self.model_pipeline, "named_steps"):
+            try:
+                final_estimator = list(self.model_pipeline.named_steps.values())[-1]
+                classes = getattr(final_estimator, "classes_", None)
+            except (AttributeError, IndexError, TypeError):
+                classes = None
+
+        if classes is None:
+            raise ValueError(
+                "The trained model does not expose classes_; cannot safely "
+                "identify the probability for class label 1."
+            )
+
+        classes = list(classes)
+        positive_indices = [
+            index for index, label in enumerate(classes) if str(label) == "1"
+        ]
+
+        if len(positive_indices) != 1:
+            raise ValueError(
+                f"Expected exactly one class labelled 1, found classes: {classes}"
+            )
+
+        positive_index = positive_indices[0]
+        if positive_index >= probabilities.shape[1]:
+            raise ValueError("Model class metadata does not match predict_proba output.")
+
+        probability = float(probabilities[0, positive_index])
+        if not np.isfinite(probability):
+            raise ValueError("Model returned a non-finite probability.")
+
+        return float(np.clip(probability, 0.0, 1.0))
 
     def evaluate_assessment(
         self, clinical_features: MLClinicalFeatures, contextual_history: ContextualPatientHistory = None
@@ -70,7 +157,7 @@ class InferenceEngine:
         emergency_warning = None
         
         if contextual_history:
-            reported_symptoms = set(contextual_history.symptoms + contextual_history.emergency_flags)
+            reported_symptoms = set((contextual_history.symptoms or []) + (contextual_history.emergency_flags or []))
             matched_emergencies = reported_symptoms.intersection(EMERGENCY_SYMPTOMS)
             if matched_emergencies:
                 is_emergency = True
@@ -84,16 +171,25 @@ class InferenceEngine:
         input_dict = clinical_features.model_dump()
         df_input = pd.DataFrame([input_dict])
 
-        # Execute inference if pipeline loaded
-        if self.model_pipeline is not None:
-            raw_score = float(self.model_pipeline.predict_proba(df_input)[0, 1])
-        else:
-            # Fallback baseline formula heuristic if artifact reloading in-flight
-            print("Model pipeline missing, using fallback baseline scoring...")
-            alt = clinical_features.Alamine_Aminotransferase
-            ast = clinical_features.Aspartate_Aminotransferase
-            bili = clinical_features.Total_Bilirubin
-            raw_score = float(np.clip((alt/50 + ast/50 + bili/2.0) / 6.0, 0.05, 0.95))
+        # If the fitted pipeline records training feature names, enforce the
+        # exact training schema and order before calling predict_proba().
+        expected_features = getattr(self.model_pipeline, "feature_names_in_", None)
+        if expected_features is not None:
+            expected_features = list(expected_features)
+            missing = [name for name in expected_features if name not in df_input.columns]
+            unexpected = [name for name in df_input.columns if name not in expected_features]
+            if missing or unexpected:
+                raise ValueError(
+                    "Assessment feature schema does not match the trained model. "
+                    f"Missing: {missing}; unexpected: {unexpected}"
+                )
+            df_input = df_input.loc[:, expected_features]
+
+        # Never substitute a hand-written formula for the trained model.
+        if self.model_pipeline is None:
+            raise RuntimeError("The trained model is unavailable; assessment cannot run.")
+
+        raw_score = self._get_positive_class_probability(df_input)
 
         # Analyze specific biomarker elevations
         alt = clinical_features.Alamine_Aminotransferase
@@ -327,7 +423,7 @@ class InferenceEngine:
 
         return AssessmentResponse(
             assessment_id=f"HC-{uuid.uuid4().hex[:8].upper()}",
-            timestamp=datetime.datetime.utcnow().isoformat() + "Z",
+            timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
             model_version=self.model_card.get("version", "1.0.0-research") if self.model_card else "1.0.0-research",
             experimental_score=round(raw_score, 4),
             qualified_risk_summary=qualified_summary,
@@ -347,46 +443,128 @@ class InferenceEngine:
             easy_patient_explanation=easy_explanation
         )
 
-    def _calculate_attributions(self, df_input: pd.DataFrame, score: float) -> List[FeatureAttribution]:
-        attributions = []
-        try:
-            # Baseline reference medians
-            reference_medians = {
-                "Age": 45.0, "Gender": "Male", "Total_Bilirubin": 1.0, "Direct_Bilirubin": 0.3,
-                "Alkaline_Phosphotase": 200.0, "Alamine_Aminotransferase": 35.0,
-                "Aspartate_Aminotransferase": 40.0, "Total_Protiens": 6.5,
-                "Albumin": 3.2, "Albumin_and_Globulin_Ratio": 0.95
-            }
-            
-            for key, val in df_input.iloc[0].items():
-                display_name, unit = FEATURE_DISPLAY_MAP.get(key, (key, ""))
-                ref = reference_medians.get(key, 0)
-                
-                if isinstance(val, (int, float)):
-                    diff = float(val) - ref
-                    shap_val = diff / (ref + 1e-5) * 0.1
-                else:
-                    shap_val = 0.05 if val == "Female" else -0.02
-                    
-                impact = "increases_risk" if shap_val > 0 else "decreases_risk"
-                direction_text = "contributed positively towards an elevated screening score" if shap_val > 0 else "exerted a stabilizing influence towards a lower score"
-                
-                explanation = (
-                    f"{display_name} value of {val} {unit} {direction_text} "
-                    f"relative to the research dataset baseline."
+    def _calculate_attributions(
+        self, df_input: pd.DataFrame, score: float
+    ) -> List[FeatureAttribution]:
+        """
+        Use the saved SHAP explainer when compatible. If it is unavailable,
+        use a clearly identified heuristic reference comparison (not SHAP).
+        """
+        feature_names = list(df_input.columns)
+        values = None
+        attribution_method = "heuristic reference comparison"
+
+        def get_model_classes():
+            classes = getattr(self.model_pipeline, "classes_", None)
+            if classes is None and self.model_pipeline is not None:
+                named_steps = getattr(self.model_pipeline, "named_steps", None)
+                if named_steps:
+                    try:
+                        classes = list(named_steps.values())[-1].classes_
+                    except (AttributeError, IndexError, TypeError):
+                        classes = None
+            return classes
+
+        if self.shap_explainer is not None:
+            try:
+                explanation = self.shap_explainer(df_input)
+                raw_values = getattr(explanation, "values", explanation)
+
+                if isinstance(raw_values, list):
+                    classes = get_model_classes()
+                    if classes is None:
+                        raise ValueError("Model class labels unavailable for SHAP.")
+                    positive_indices = [
+                        i for i, label in enumerate(classes) if str(label) == "1"
+                    ]
+                    if len(positive_indices) != 1:
+                        raise ValueError("Unable to identify positive class for SHAP.")
+                    positive_index = positive_indices[0]
+                    if positive_index >= len(raw_values):
+                        raise ValueError("SHAP class output does not match model classes.")
+                    raw_values = raw_values[positive_index]
+
+                shap_array = np.asarray(raw_values)
+
+                if shap_array.ndim == 3:
+                    if shap_array.shape[0] != 1:
+                        raise ValueError(f"Unexpected SHAP output shape: {shap_array.shape}")
+                    classes = get_model_classes()
+                    if classes is None:
+                        raise ValueError("Model class labels unavailable for SHAP.")
+                    positive_indices = [
+                        i for i, label in enumerate(classes) if str(label) == "1"
+                    ]
+                    if len(positive_indices) != 1:
+                        raise ValueError("Unable to identify positive class for SHAP.")
+                    positive_index = positive_indices[0]
+                    if shap_array.shape[1] != len(feature_names):
+                        raise ValueError("SHAP feature count mismatch.")
+                    if shap_array.shape[2] != len(classes):
+                        raise ValueError("SHAP class count mismatch.")
+                    shap_array = shap_array[0, :, positive_index]
+                elif shap_array.ndim == 2:
+                    if shap_array.shape[0] != 1:
+                        raise ValueError(f"Unexpected SHAP output shape: {shap_array.shape}")
+                    shap_array = shap_array[0]
+                elif shap_array.ndim != 1:
+                    raise ValueError(f"Unsupported SHAP output shape: {shap_array.shape}")
+
+                if shap_array.shape[0] != len(feature_names):
+                    raise ValueError("SHAP feature count mismatch.")
+                values = np.asarray(shap_array, dtype=float)
+                if not np.all(np.isfinite(values)):
+                    raise ValueError("SHAP returned non-finite values.")
+                attribution_method = "SHAP"
+            except Exception as exc:
+                print(
+                    "SHAP attribution unavailable; using heuristic reference "
+                    f"comparison instead. Details: {exc}"
                 )
-                
-                attributions.append(FeatureAttribution(
+                values = None
+
+        # Do not fabricate SHAP-like values. If the saved explainer is missing
+        # or incompatible, return no attributions and let the API disclose that.
+        if values is None:
+            return []
+
+        attributions: List[FeatureAttribution] = []
+        for index, key in enumerate(feature_names):
+            value = df_input.iloc[0][key]
+            display_name, unit = FEATURE_DISPLAY_MAP.get(key, (key, ""))
+            attribution_value = float(values[index])
+
+            if attribution_value > 0:
+                impact = "increases_risk"
+                direction_text = "contributed positively to the experimental screening score"
+            elif attribution_value < 0:
+                impact = "decreases_risk"
+                direction_text = "contributed negatively to the experimental screening score"
+            else:
+                impact = "neutral"
+                direction_text = "had little or no measured contribution to the experimental screening score"
+
+            method_note = (
+                "SHAP attribution"
+                if attribution_method == "SHAP"
+                else "heuristic reference comparison (not SHAP)"
+            )
+            explanation = (
+                f"{display_name} value of {value} {unit} {direction_text}. "
+                f"Attribution method: {method_note}."
+            ).strip()
+
+            attributions.append(
+                FeatureAttribution(
                     feature=key,
                     display_name=display_name,
-                    value=val,
-                    shap_value=round(shap_val, 4),
+                    value=value,
+                    shap_value=round(attribution_value, 4),
                     impact_direction=impact,
-                    plain_language_explanation=explanation
-                ))
-        except Exception as e:
-            print(f"Error calculating attributions: {e}")
-            
+                    plain_language_explanation=explanation,
+                )
+            )
+
         return attributions
 
 inference_engine = InferenceEngine()
